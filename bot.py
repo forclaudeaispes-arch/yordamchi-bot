@@ -1,6 +1,11 @@
-import os, json, time, base64, random, threading, urllib.parse, requests, telebot
+import os, re, json, time, base64, random, asyncio, threading, urllib.parse, requests, telebot
 from telebot import types
 from flask import Flask
+
+try:
+    import edge_tts
+except Exception:
+    edge_tts = None
 
 bot = telebot.TeleBot(os.environ["BOT_TOKEN"])
 GROQ_KEY = os.environ["GROQ_KEY"].strip()
@@ -9,6 +14,9 @@ HEAD = {"Authorization": "Bearer " + GROQ_KEY}
 CHAT_MODEL = "openai/gpt-oss-120b"
 VISION_MODEL = "qwen/qwen3.8-27b"
 STT_MODEL = "whisper-large-v3"
+TTS_VOICE = "uz-UZ-MadinaNeural"
+QUIZ_TOTAL = 5
+QUIZ_TIME = 30
 
 BASE = ("Sening isming Bek, tahallusing HBB. Tanishganingda yoki kimligingni soʻrashganda "
         "'Ismim Bek, tahallusim HBB' deb tanishtir. Sen doʻstona, samimiy va aqlli yordamchisan. "
@@ -34,6 +42,9 @@ TOPICS = {
 MAX = 10
 history = {}
 mode = {}
+voice_reply = set()
+sessions = {}
+polls = {}
 
 app = Flask(__name__)
 
@@ -66,7 +77,23 @@ def send_long(m, text):
             bot.send_message(m.chat.id, chunk)
 
 
-def chat(m, text):
+def speak(cid, text):
+    if edge_tts is None:
+        bot.send_message(cid, "Ovoz moduli oʻrnatilmagan (requirements.txt ga edge-tts qoʻshilmagan).")
+        return
+    clean = re.sub(r"[*#`_]", "", text)[:1200]
+    path = "/tmp/ans_" + str(cid) + ".mp3"
+    try:
+        async def run():
+            await edge_tts.Communicate(clean, TTS_VOICE).save(path)
+        asyncio.run(run())
+        with open(path, "rb") as f:
+            bot.send_voice(cid, f)
+    except Exception as e:
+        bot.send_message(cid, "Ovoz yaratib boʻlmadi: " + str(e)[:150])
+
+
+def chat(m, text, voice=False):
     h = history.setdefault(m.chat.id, [])
     h.append({"role": "user", "content": text})
     try:
@@ -77,6 +104,10 @@ def chat(m, text):
     except Exception as e:
         h.pop()
         bot.reply_to(m, "Xato: " + str(e)[:300])
+        return
+    if voice or m.chat.id in voice_reply:
+        bot.send_chat_action(m.chat.id, "record_voice")
+        speak(m.chat.id, answer)
 
 
 def menu_markup():
@@ -85,6 +116,7 @@ def menu_markup():
         types.InlineKeyboardButton("🎨 Rasm yarat", callback_data="menu:rasm"),
         types.InlineKeyboardButton("🧠 Viktorina", callback_data="menu:viktorina"),
         types.InlineKeyboardButton("🎭 Rejim", callback_data="menu:rejim"),
+        types.InlineKeyboardButton("🎤 Ovoz", callback_data="menu:ovoz"),
         types.InlineKeyboardButton("🧹 Yangi suhbat", callback_data="menu:yangi"),
     )
     return kb
@@ -99,31 +131,124 @@ def show_modes(cid):
 def show_topics(cid):
     kb = types.InlineKeyboardMarkup(row_width=2)
     kb.add(*[types.InlineKeyboardButton(v[0], callback_data="quiz:" + k) for k, v in TOPICS.items()])
-    bot.send_message(cid, "Viktorina mavzusini tanla:", reply_markup=kb)
+    bot.send_message(cid, "Viktorina mavzusini tanla (" + str(QUIZ_TOTAL) + " ta savol, har biriga " + str(QUIZ_TIME) + " soniya):", reply_markup=kb)
 
 
-def send_quiz(cid, topic):
+def toggle_voice(cid):
+    if cid in voice_reply:
+        voice_reply.discard(cid)
+        bot.send_message(cid, "🔇 Ovozli javob oʻchirildi. Ovozli xabar yuborsang, baribir ovoz bilan javob beraman.")
+    else:
+        voice_reply.add(cid)
+        bot.send_message(cid, "🔊 Ovozli javob yoqildi. Endi har bir javobimni ovoz bilan ham yuboraman. Ovozli xabar yuborsang ham tushunaman. Oʻchirish uchun yana /ovoz yoz.")
+
+
+# ---------- Viktorina ----------
+
+def gen_question(topic, asked):
+    avoid = ""
+    if asked:
+        avoid = "Bu savollarni takrorlama: " + " | ".join(asked[-8:]) + ". "
+    prompt = ('Oʻzbek tilida "' + topic + '" mavzusida 1 ta qiziqarli test savoli tuz. '
+              'Qiyinlik oʻrtacha. ' + avoid + 'Tasodifiy raqam: ' + str(random.randint(1, 99999)) + '. '
+              'Format: {"q": "savol", "options": ["A", "B", "C", "D"], "correct": 0, "explanation": "qisqa izoh"}. '
+              '"correct" - toʻgʻri javob indeksi (0 dan 3 gacha). Variantlar roppa-rosa 4 ta va 90 belgidan qisqa. '
+              'Savol 250 belgidan, izoh 180 belgidan qisqa boʻlsin.')
+    raw = groq([
+        {"role": "system", "content": "You write quiz questions. Reply with ONLY valid JSON, no markdown."},
+        {"role": "user", "content": prompt},
+    ])
+    d = json.loads(raw[raw.find("{"):raw.rfind("}") + 1])
+    opts = [str(o)[:100] for o in d["options"]][:4]
+    correct = int(d["correct"])
+    if len(opts) != 4 or not 0 <= correct < 4:
+        raise Exception("savol formati notoʻgʻri")
+    right = opts[correct]
+    random.shuffle(opts)
+    return str(d["q"])[:280], opts, opts.index(right), str(d.get("explanation", ""))[:200]
+
+
+def start_quiz(cid, topic):
+    sessions[cid] = {"id": random.randint(1, 10 ** 9), "topic": topic, "n": 0,
+                     "score": 0, "total": QUIZ_TOTAL, "asked": []}
+    next_question(cid)
+
+
+def next_question(cid):
+    s = sessions.get(cid)
+    if not s:
+        return
+    if s["n"] >= s["total"]:
+        finish_quiz(cid)
+        return
+    bot.send_chat_action(cid, "typing")
+    q = None
+    for _ in range(2):
+        try:
+            q = gen_question(s["topic"], s["asked"])
+            break
+        except Exception:
+            pass
+    if not q:
+        sessions.pop(cid, None)
+        bot.send_message(cid, "Savol tuzib boʻlmadi, viktorina toʻxtatildi. Yana urinib koʻr: /viktorina")
+        return
+    s["n"] += 1
+    s["asked"].append(q[0])
     try:
-        bot.send_chat_action(cid, "typing")
-        prompt = ('Oʻzbek tilida "' + topic + '" mavzusida 1 ta qiziqarli test savoli tuz. '
-                  'Qiyinlik oʻrtacha. Tasodifiy raqam: ' + str(random.randint(1, 99999)) + '. '
-                  'Format: {"q": "savol", "options": ["A", "B", "C", "D"], "correct": 0, "explanation": "qisqa izoh"}. '
-                  '"correct" - toʻgʻri javob indeksi (0 dan 3 gacha). Variantlar roppa-rosa 4 ta va 90 belgidan qisqa. '
-                  'Savol 250 belgidan, izoh 180 belgidan qisqa boʻlsin.')
-        raw = groq([
-            {"role": "system", "content": "You write quiz questions. Reply with ONLY valid JSON, no markdown."},
-            {"role": "user", "content": prompt},
-        ])
-        d = json.loads(raw[raw.find("{"):raw.rfind("}") + 1])
-        opts = [str(o)[:100] for o in d["options"]][:4]
-        correct = int(d["correct"])
-        if len(opts) != 4 or not 0 <= correct < 4:
-            raise Exception("savol formati notoʻgʻri")
-        bot.send_poll(cid, str(d["q"])[:300], opts, type="quiz", correct_option_id=correct,
-                      explanation=str(d.get("explanation", ""))[:200], is_anonymous=False)
+        msg = bot.send_poll(cid, str(s["n"]) + "/" + str(s["total"]) + ". " + q[0], q[1],
+                            type="quiz", correct_option_id=q[2], explanation=q[3],
+                            is_anonymous=False, open_period=QUIZ_TIME)
+        polls[msg.poll.id] = {"cid": cid, "sid": s["id"], "correct": q[2], "answer": q[1][q[2]]}
     except Exception as e:
-        bot.send_message(cid, "Savol tuzib boʻlmadi, yana urinib koʻr. (" + str(e)[:100] + ")")
+        sessions.pop(cid, None)
+        bot.send_message(cid, "Savolni yuborib boʻlmadi: " + str(e)[:150])
 
+
+def finish_quiz(cid):
+    s = sessions.pop(cid, None)
+    if not s:
+        return
+    sc, tot = s["score"], s["total"]
+    if sc == tot:
+        note = "Ajoyib, hammasi toʻgʻri! 🏆"
+    elif sc >= tot // 2 + 1:
+        note = "Yaxshi natija! 👏"
+    else:
+        note = "Hechqisi yoʻq, keyingisida yaxshiroq boʻladi 💪"
+    kb = types.InlineKeyboardMarkup()
+    kb.add(types.InlineKeyboardButton("🔁 Yana oʻynash", callback_data="menu:viktorina"))
+    bot.send_message(cid, "🏁 Viktorina tugadi!\nNatijang: " + str(sc) + "/" + str(tot) + "\n" + note, reply_markup=kb)
+
+
+@bot.poll_answer_handler()
+def on_poll_answer(pa):
+    info = polls.pop(pa.poll_id, None)
+    if not info:
+        return
+    s = sessions.get(info["cid"])
+    if not s or s["id"] != info["sid"]:
+        return
+    if pa.option_ids and pa.option_ids[0] == info["correct"]:
+        s["score"] += 1
+    threading.Timer(4, next_question, args=[info["cid"]]).start()
+
+
+@bot.poll_handler(func=lambda p: True)
+def on_poll(p):
+    if not p.is_closed:
+        return
+    info = polls.pop(p.id, None)
+    if not info:
+        return
+    s = sessions.get(info["cid"])
+    if not s or s["id"] != info["sid"]:
+        return
+    bot.send_message(info["cid"], "⏰ Vaqt tugadi! Toʻgʻri javob: " + info["answer"])
+    threading.Timer(3, next_question, args=[info["cid"]]).start()
+
+
+# ---------- Rasm ----------
 
 def gen_image(prompt_en):
     url = ("https://image.pollinations.ai/prompt/" + urllib.parse.quote(prompt_en)
@@ -138,6 +263,8 @@ def gen_image(prompt_en):
     return None, code
 
 
+# ---------- Buyruqlar ----------
+
 @bot.message_handler(commands=["start", "help", "menu"])
 def start(m):
     bot.send_message(
@@ -151,6 +278,7 @@ def start(m):
 @bot.message_handler(commands=["yangi"])
 def reset(m):
     history[m.chat.id] = []
+    sessions.pop(m.chat.id, None)
     bot.reply_to(m, "Suhbatni yangiladim. Yangi mavzu boshlaymiz!")
 
 
@@ -159,11 +287,16 @@ def cmd_rejim(m):
     show_modes(m.chat.id)
 
 
+@bot.message_handler(commands=["ovoz"])
+def cmd_voice(m):
+    toggle_voice(m.chat.id)
+
+
 @bot.message_handler(commands=["viktorina"])
 def cmd_quiz(m):
     parts = m.text.split(maxsplit=1)
     if len(parts) > 1:
-        send_quiz(m.chat.id, parts[1][:80])
+        start_quiz(m.chat.id, parts[1][:80])
     else:
         show_topics(m.chat.id)
 
@@ -200,15 +333,18 @@ def on_callback(c):
         show_topics(cid)
     elif d == "menu:rejim":
         show_modes(cid)
+    elif d == "menu:ovoz":
+        toggle_voice(cid)
     elif d == "menu:yangi":
         history[cid] = []
+        sessions.pop(cid, None)
         bot.send_message(cid, "Suhbatni yangiladim. Yangi mavzu boshlaymiz!")
     elif d.startswith("mode:") and d[5:] in MODES:
         mode[cid] = d[5:]
         history[cid] = []
         bot.send_message(cid, "Rejim oʻzgardi: " + MODES[d[5:]][0])
     elif d.startswith("quiz:") and d[5:] in TOPICS:
-        send_quiz(cid, TOPICS[d[5:]][1])
+        start_quiz(cid, TOPICS[d[5:]][1])
 
 
 @bot.message_handler(content_types=["voice", "audio"])
@@ -225,7 +361,7 @@ def on_voice(m):
             bot.reply_to(m, "Ovozni tushunolmadim, qayta yuborib koʻr.")
             return
         bot.reply_to(m, "🎤 " + text)
-        chat(m, text)
+        chat(m, text, voice=True)
     except Exception as e:
         bot.reply_to(m, "Xato: " + str(e)[:300])
 
@@ -263,6 +399,7 @@ try:
         types.BotCommand("start", "Menyu"),
         types.BotCommand("rasm", "Rasm yaratish"),
         types.BotCommand("viktorina", "Viktorina oʻynash"),
+        types.BotCommand("ovoz", "Ovozli javobni yoqish/oʻchirish"),
         types.BotCommand("rejim", "Rejimni tanlash"),
         types.BotCommand("yangi", "Suhbatni yangilash"),
     ])
