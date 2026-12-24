@@ -8,6 +8,8 @@ except Exception:
     edge_tts = None
 
 bot = telebot.TeleBot(os.environ["BOT_TOKEN"])
+import shaxmat
+shaxmat.setup(bot, lambda *a, **k: groq(*a, **k))
 GROQ_KEY = os.environ["GROQ_KEY"].strip()
 GROQ = "https://api.groq.com/openai/v1"
 HEAD = {"Authorization": "Bearer " + GROQ_KEY}
@@ -117,6 +119,7 @@ def menu_markup():
         types.InlineKeyboardButton("🧠 Viktorina", callback_data="menu:viktorina"),
         types.InlineKeyboardButton("🎭 Rejim", callback_data="menu:rejim"),
         types.InlineKeyboardButton("🎤 Ovoz", callback_data="menu:ovoz"),
+        types.InlineKeyboardButton("♟ Shaxmat", callback_data="menu:shaxmat"),
         types.InlineKeyboardButton("🧹 Yangi suhbat", callback_data="menu:yangi"),
     )
     return kb
@@ -400,6 +403,7 @@ try:
         types.BotCommand("rasm", "Rasm yaratish"),
         types.BotCommand("viktorina", "Viktorina oʻynash"),
         types.BotCommand("ovoz", "Ovozli javobni yoqish/oʻchirish"),
+        types.BotCommand("shaxmat", "Bek bilan shaxmat oʻynash"),
         types.BotCommand("rejim", "Rejimni tanlash"),
         types.BotCommand("yangi", "Suhbatni yangilash"),
     ])
