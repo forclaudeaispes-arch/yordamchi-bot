@@ -4,3 +4,4 @@ flask
 edge-tts
 chess
 chessboard-image
+setuptools<81
