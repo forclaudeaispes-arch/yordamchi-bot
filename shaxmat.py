@@ -1,6 +1,11 @@
-import time, random
+import io, time, random, inspect
 import chess
 from telebot import types
+
+try:
+    import chessboard_image as cbi
+except Exception:
+    cbi = None
 
 # daraja: (nomi, maksimal chuqurlik, soniyalik vaqt chegarasi)
 LEVELS = {
@@ -144,6 +149,27 @@ def choose_move(board, level, tl=None):
 
 # ---------- Oʻyin interfeysi ----------
 
+def render_png(g):
+    fen = g["board"].fen()
+    pov = "white" if g["user"] == chess.WHITE else "black"
+    kw = {"size": 560, "player_pov": pov, "show_coordinates": True}
+    fn = cbi.generate_bytes if hasattr(cbi, "generate_bytes") else cbi.generate_pil
+    try:
+        params = inspect.signature(fn).parameters
+        if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            kw = {k: v for k, v in kw.items() if k in params}
+    except Exception:
+        kw = {}
+    out = fn(fen, **kw)
+    if isinstance(out, (bytes, bytearray)):
+        return bytes(out)
+    if hasattr(out, "getvalue"):
+        return out.getvalue()
+    buf = io.BytesIO()
+    out.save(buf, "PNG")
+    return buf.getvalue()
+
+
 def header(g):
     side = "oq ♙" if g["user"] == chess.WHITE else "qora ♟"
     return "♟ Shaxmat · " + LEVELS[g["level"]][0] + "\nSen: " + side + "  |  Raqib: Bek"
@@ -162,6 +188,7 @@ def screen(g, note=""):
 
 
 def board_markup(g, final=False):
+    """Zaxira: rasm chiqmasa, tugmali taxta."""
     board = g["board"]
     user = g["user"]
     sel = g["sel"]
@@ -193,9 +220,42 @@ def board_markup(g, final=False):
     return kb
 
 
-def refresh(g, text):
+def ctrl_markup(g, final=False):
+    """Haqiqiy taxta rasmi ostidagi tugmalar."""
+    kb = types.InlineKeyboardMarkup(row_width=4)
+    if final:
+        kb.row(types.InlineKeyboardButton("🔁 Yana oʻynash", callback_data="menu:shaxmat"))
+        return kb
+    board = g["board"]
+    sel = g["sel"]
+    if sel is None:
+        froms = sorted({mv.from_square for mv in board.legal_moves},
+                       key=lambda s: (board.piece_type_at(s), s))
+        kb.add(*[types.InlineKeyboardButton(PIECES[board.piece_at(s).symbol()] + chess.square_name(s),
+                                            callback_data="shx:sq:" + str(s)) for s in froms])
+    else:
+        tos = sorted({mv.to_square for mv in board.legal_moves if mv.from_square == sel})
+        kb.add(*[types.InlineKeyboardButton(("×" if board.piece_at(t) else "") + chess.square_name(t),
+                                            callback_data="shx:sq:" + str(t)) for t in tos])
+        kb.row(types.InlineKeyboardButton("↩ Orqaga", callback_data="shx:sq:" + str(sel)))
+    kb.row(types.InlineKeyboardButton("💡 Maslahat", callback_data="shx:hint"),
+           types.InlineKeyboardButton("🏳 Taslim", callback_data="shx:resign"))
+    return kb
+
+
+def refresh(g, note="", media=False, thinking=False, final=False):
+    caption = screen(g, note)
     try:
-        bot.edit_message_text(text, chat_id=g["cid"], message_id=g["msg"], reply_markup=board_markup(g))
+        if g["img"]:
+            kb = None if thinking else ctrl_markup(g, final)
+            if media:
+                bot.edit_message_media(types.InputMediaPhoto(render_png(g), caption=caption),
+                                       chat_id=g["cid"], message_id=g["msg"], reply_markup=kb)
+            else:
+                bot.edit_message_caption(caption, chat_id=g["cid"], message_id=g["msg"], reply_markup=kb)
+        else:
+            kb = None if thinking else board_markup(g, final)
+            bot.edit_message_text(caption, chat_id=g["cid"], message_id=g["msg"], reply_markup=kb)
     except Exception:
         pass
 
@@ -211,15 +271,7 @@ def result_text(g):
 
 def finish(g, result):
     games.pop(g["cid"], None)
-    lines = [header(g)]
-    if g["last"]:
-        lines.append(g["last"])
-    lines.append(result)
-    try:
-        bot.edit_message_text("\n".join(lines), chat_id=g["cid"], message_id=g["msg"],
-                              reply_markup=board_markup(g, final=True))
-    except Exception:
-        pass
+    refresh(g, result, media=True, final=True)
 
 
 def bek_comment(san, cap, chk):
@@ -244,7 +296,7 @@ def bek_turn(g, user_san):
     board = g["board"]
     if user_san:
         g["last"] = "Sen: " + user_san
-    refresh(g, screen(g, "🤔 Bek oʻylayapti..."))
+    refresh(g, "🤔 Bek oʻylayapti...", media=True, thinking=True)
     move = choose_move(board, g["level"])
     san = board.san(move)
     cap = board.is_capture(move)
@@ -255,8 +307,7 @@ def bek_turn(g, user_san):
         finish(g, result_text(g))
         return
     comment = bek_comment(san, cap, chk)
-    note = "💬 " + comment if comment else ""
-    refresh(g, screen(g, note))
+    refresh(g, ("💬 " + comment) if comment else "", media=True)
 
 
 def show_levels(cid):
@@ -284,16 +335,38 @@ def start_game(cid, level, color):
         user = random.choice([chess.WHITE, chess.BLACK])
     games.pop(cid, None)
     g = {"cid": cid, "board": chess.Board(), "user": user, "level": level,
-         "sel": None, "busy": True, "msg": None, "last": ""}
+         "sel": None, "busy": True, "msg": None, "last": "", "img": False}
     try:
-        note = "Sening navbating. Donani bos, keyin borishi kerak boʻlgan katakni bos." if user == chess.WHITE else ""
-        sent = bot.send_message(cid, screen(g, note), reply_markup=board_markup(g))
+        note = ""
+        if user == chess.WHITE:
+            note = "Sening navbating. Pastdan donani tanla yoki yurishni yoz (masalan: e4, Nf3)."
+        sent = None
+        if cbi is not None:
+            try:
+                sent = bot.send_photo(cid, render_png(g), caption=screen(g, note), reply_markup=ctrl_markup(g))
+                g["img"] = True
+            except Exception:
+                sent = None
+        if sent is None:
+            sent = bot.send_message(cid, screen(g, note), reply_markup=board_markup(g))
         g["msg"] = sent.message_id
         games[cid] = g
         if user == chess.BLACK:
             bek_turn(g, None)
     finally:
         g["busy"] = False
+
+
+def play_user_move(g, move):
+    board = g["board"]
+    user_san = board.san(move)
+    board.push(move)
+    g["sel"] = None
+    if board.is_game_over(claim_draw=True):
+        g["last"] = "Sen: " + user_san
+        finish(g, result_text(g))
+        return
+    bek_turn(g, user_san)
 
 
 def handle_action(g, p, ack):
@@ -320,19 +393,19 @@ def handle_action(g, p, ack):
         if mine:
             ack()
             g["sel"] = sq
-            refresh(g, screen(g, "Endi borishi kerak boʻlgan katakni tanla."))
+            refresh(g, "Endi borishi kerak boʻlgan katakni tanla.")
         else:
             ack("Avval oʻz donangni tanla")
         return
     if sq == g["sel"]:
         ack()
         g["sel"] = None
-        refresh(g, screen(g, "Donani tanla."))
+        refresh(g, "Donani tanla.")
         return
     if mine:
         ack()
         g["sel"] = sq
-        refresh(g, screen(g, "Endi borishi kerak boʻlgan katakni tanla."))
+        refresh(g, "Endi borishi kerak boʻlgan katakni tanla.")
         return
     move = chess.Move(g["sel"], sq)
     if board.piece_type_at(g["sel"]) == chess.PAWN and chess.square_rank(sq) in (0, 7):
@@ -340,17 +413,10 @@ def handle_action(g, p, ack):
     if move not in board.legal_moves:
         ack("Bunday yurish mumkin emas ❌")
         g["sel"] = None
-        refresh(g, screen(g, "Donani tanla."))
+        refresh(g, "Donani tanla.")
         return
     ack()
-    user_san = board.san(move)
-    board.push(move)
-    g["sel"] = None
-    if board.is_game_over(claim_draw=True):
-        g["last"] = "Sen: " + user_san
-        finish(g, result_text(g))
-        return
-    bek_turn(g, user_san)
+    play_user_move(g, move)
 
 
 def on_chess_callback(c):
@@ -396,6 +462,57 @@ def on_chess_callback(c):
         g["busy"] = False
 
 
+# ---------- Yurishni yozib kiritish (e4, Nf3, e2e4) ----------
+
+def parse_move(board, text):
+    t = (text or "").strip().replace(" ", "").replace("0-0-0", "O-O-O").replace("0-0", "O-O")
+    if not t or len(t) > 8:
+        return None
+    for cand in (t, t[0].upper() + t[1:]):
+        try:
+            return board.parse_san(cand)
+        except Exception:
+            pass
+    try:
+        mv = chess.Move.from_uci(t.lower())
+        if mv in board.legal_moves:
+            return mv
+        mv = chess.Move.from_uci(t.lower() + "q")
+        if mv in board.legal_moves:
+            return mv
+    except Exception:
+        pass
+    return None
+
+
+def is_move_msg(m):
+    if m.content_type != "text" or not m.text or m.text.startswith("/"):
+        return False
+    g = games.get(m.chat.id)
+    if not g or g["board"].turn != g["user"]:
+        return False
+    return parse_move(g["board"], m.text) is not None
+
+
+def on_move_text(m):
+    g = games.get(m.chat.id)
+    if not g:
+        return
+    if g["busy"]:
+        bot.reply_to(m, "Bek oʻylayapti, biroz kut 🙂")
+        return
+    mv = parse_move(g["board"], m.text)
+    if mv is None:
+        return
+    g["busy"] = True
+    try:
+        play_user_move(g, mv)
+    except Exception as e:
+        bot.reply_to(m, "Xato: " + str(e)[:200])
+    finally:
+        g["busy"] = False
+
+
 def cmd_chess(m):
     show_levels(m.chat.id)
 
@@ -405,6 +522,7 @@ def setup(bot_, groq_):
     bot = bot_
     groq = groq_
     bot.message_handler(commands=["shaxmat"])(cmd_chess)
+    bot.message_handler(func=is_move_msg, content_types=["text"])(on_move_text)
     bot.callback_query_handler(
         func=lambda c: (c.data or "").startswith("shx:") or c.data == "menu:shaxmat"
     )(on_chess_callback)
