@@ -526,19 +526,24 @@ def setup(bot_, groq_):
     bot.callback_query_handler(
         func=lambda c: (c.data or "").startswith("shx:") or c.data == "menu:shaxmat"
     )(on_chess_callback)
-    def tekshir(m):
+def tekshir(m):
     try:
-        import chessboard_image as c
-        png = c.generate_bytes(chess.STARTING_FEN, size=400)
+        if cbi is None:
+            raise RuntimeError("chessboard-image kutubxonasi yuklanmadi")
+        png = cbi.generate_bytes(chess.STARTING_FEN, size=400)
         bot.send_photo(m.chat.id, png, caption="✅ Rasm chizildi")
     except Exception as e:
         xato = str(e).replace(bot.token, "***")[:500]
         bot.send_message(m.chat.id, "❌ " + type(e).__name__ + ": " + xato)
 
 
-_old_setup = setup
-
-
 def setup(bot_, groq_):
-    _old_setup(bot_, groq_)
-    bot_.message_handler(commands=["tekshir"])(tekshir)
+    global bot, groq
+    bot = bot_
+    groq = groq_
+    bot.message_handler(commands=["shaxmat"])(cmd_chess)
+    bot.message_handler(commands=["tekshir"])(tekshir)
+    bot.message_handler(func=is_move_msg, content_types=["text"])(on_move_text)
+    bot.callback_query_handler(
+        func=lambda c: (c.data or "").startswith("shx:") or c.data == "menu:shaxmat"
+    )(on_chess_callback)
