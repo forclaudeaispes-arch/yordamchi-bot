@@ -3,3 +3,4 @@ requests
 flask
 edge-tts
 chess
+chessboard-image
